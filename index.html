@@ -1,0 +1,564 @@
+"""
+Telegram Store Bot (wallet + shop + reseller + daily gift + top sellers)
+Install:  pip install "python-telegram-bot[job-queue]==22.*"
+Run:      BOT_TOKEN=xxxx python store_bot.py
+"""
+import os, random, sqlite3, html, logging
+from datetime import datetime, timedelta, time as dtime
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+from telegram.ext import (ApplicationBuilder, CommandHandler, CallbackQueryHandler,
+                          MessageHandler, ContextTypes, filters)
+
+# ===================== CONFIG =====================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9259141183:AAHRzNGFyGqr1hIFtFKw5tRh_c2YOJC2TDM")
+ADMIN_IDS = [8431806527]            # apni Telegram ID
+STORE_NAME = "BajiSellerStoreBot"
+UPI_ID = "9654107428@fam"
+SUPPORT_USERNAME = "@ADITYA7601"   # without @
+RESELLER_FEE = 50.0
+RESELLER_QUOTA = 30                # keys per period
+RESELLER_DAYS = 30
+MIN_TOPUP, MAX_TOPUP = 10.0, 50000.0
+QUICK_AMOUNTS = [100, 500, 1000, 2000]
+GIFT_RANGE = (1, 5)               # daily lucky bonus (Rs)
+REF_BONUS = 2.0
+CATEGORIES = {
+    "nonroot": "🤖 ANDROID NONROOT",
+    "root": "🤖 ANDROID ROOT",
+    "pc": "💻 PC / COMPUTER",
+    "ios": "🍎 IOS / IPHONE",
+}
+# ==================================================
+
+logging.basicConfig(level=logging.INFO)
+FMT = "%Y-%m-%d %H:%M:%S"
+now = lambda: datetime.utcnow()
+esc = html.escape
+
+db = sqlite3.connect("store.db", check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, role TEXT DEFAULT 'USER',
+  balance REAL DEFAULT 0, reseller_since TEXT, last_gift TEXT, ref_by INTEGER,
+  joined TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT,
+  name TEXT, status TEXT DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER,
+  label TEXT, price REAL, reseller_price REAL);
+CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER,
+  key TEXT, sold INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  plan_id INTEGER, price REAL, key TEXT, ts TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS topups(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  amount REAL, status TEXT DEFAULT 'pending', ts TEXT DEFAULT CURRENT_TIMESTAMP);
+""")
+
+
+def q(sql, args=()):
+    cur = db.execute(sql, args)
+    db.commit()
+    return cur
+
+
+# ---------- helpers ----------
+def b(text, data=None, style=None, url=None):
+    """Button. style = primary(blue) / success(green) / danger(red) -> needs Bot API 9.4+"""
+    kw = {"api_kwargs": {"style": style}} if style else {}
+    return InlineKeyboardButton(text, callback_data=data, url=url, **kw)
+
+
+async def show(update: Update, text, kb=None):
+    markup = InlineKeyboardMarkup(kb) if kb else None
+    cq = update.callback_query
+    try:
+        if cq:
+            await cq.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        else:
+            await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+def get_user(tg_user, ref=None):
+    u = q("SELECT * FROM users WHERE id=?", (tg_user.id,)).fetchone()
+    if not u:
+        role = "ADMIN" if tg_user.id in ADMIN_IDS else "USER"
+        q("INSERT INTO users(id,name,role,ref_by) VALUES(?,?,?,?)",
+          (tg_user.id, tg_user.full_name, role, ref))
+        if ref and ref != tg_user.id and q("SELECT 1 FROM users WHERE id=?", (ref,)).fetchone():
+            q("UPDATE users SET balance=balance+? WHERE id=?", (REF_BONUS, ref))
+        u = q("SELECT * FROM users WHERE id=?", (tg_user.id,)).fetchone()
+    elif u["name"] != tg_user.full_name:
+        q("UPDATE users SET name=? WHERE id=?", (tg_user.full_name, tg_user.id))
+    return u
+
+
+def price_for(user, plan):
+    return plan["reseller_price"] if user["role"] in ("RESELLER", "ADMIN") else plan["price"]
+
+
+def is_admin(uid):
+    return uid in ADMIN_IDS
+
+
+BACK_HOME = [[b("👆 Back", "home", "danger")]]
+
+
+# ---------- HOME ----------
+def home_view(user):
+    text = (
+        f"🛒 ━━━━ <b>{esc(STORE_NAME)}</b> ━━━━ 🛒\n\n"
+        f"👑 Welcome, <i>{esc(user['name'])}</i>\n\n"
+        "🔝 ━━ <b>STORE HIGHLIGHTS</b> ━━ 🔝\n\n"
+        "<blockquote>🎮 Premium Digital Keys\n"
+        "🟢 Instant Delivery 24/7\n"
+        "💯 100% Secure Payment\n"
+        "🏷 Best Prices Guaranteed\n"
+        "🇮🇳 Safe And Trusted\n"
+        "✅ Professional Support</blockquote>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"💰 <b>Wallet Balance:</b> ₹{user['balance']:.2f}\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "🔥 <i>Tap Shop Now to Start!</i>"
+    )
+    kb = []
+    if user["role"] == "ADMIN":
+        kb.append([b("🛡 Admin Panel", "admin", "success")])
+    kb += [
+        [b("🛒 Shop / Store Product", "shop", "danger")],
+        [b("🪙 Add Balance", "bal", "success"), b("👑 My Profile", "profile", "primary")],
+        [b("🔥 Upgrade to Reseller", "reseller", "danger")],
+        [b("📖 How To Use", "howto", "primary"), b("🎁 Lucky", "lucky", "success")],
+        [b("🔷 Share", "share", "primary"), b("🔔 Support", url=f"https://t.me/{SUPPORT_USERNAME}")],
+        [b("🔥 Top 5 Sellers Monthly", "top5", "primary")],
+    ]
+    return text, kb
+
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ref = None
+    if ctx.args and ctx.args[0].startswith("ref") and ctx.args[0][3:].isdigit():
+        ref = int(ctx.args[0][3:])
+    ctx.user_data.pop("await", None)
+    user = get_user(update.effective_user, ref)
+    text, kb = home_view(user)
+    await show(update, text, kb)
+
+
+# ---------- CALLBACK ROUTER ----------
+async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    cq = update.callback_query
+    uid = update.effective_user.id
+    user = get_user(update.effective_user)
+    parts = cq.data.split(":")
+    act, arg = parts[0], (parts[1] if len(parts) > 1 else None)
+
+    # ---- home ----
+    if act == "home":
+        ctx.user_data.pop("await", None)
+        await cq.answer()
+        text, kb = home_view(user)
+        return await show(update, text, kb)
+
+    # ---- shop ----
+    if act == "shop":
+        await cq.answer()
+        kb = [[b(n, f"cat:{k}", "primary")] for k, n in CATEGORIES.items()] + BACK_HOME
+        return await show(update, "🛒 <b>PRODUCT STORE — SHOP</b> 🛒\n\n📱 Select your category:", kb)
+
+    if act == "cat":
+        await cq.answer()
+        rows = q("SELECT * FROM products WHERE category=? ORDER BY id", (arg,)).fetchall()
+        kb = []
+        for p in rows:
+            if p["status"] == "active":
+                kb.append([b(p["name"], f"prod:{p['id']}", "primary")])
+            else:
+                kb.append([b(f"🛠 {p['name']}", f"prod:{p['id']}", "danger")])
+        kb.append([b("👆 Back", "shop", "danger")])
+        return await show(update, "🛒 <b>PRODUCT STORE — SHOP</b> 🛒\n\n🔥 Choose a product:", kb)
+
+    if act == "prod":
+        p = q("SELECT * FROM products WHERE id=?", (arg,)).fetchone()
+        if not p:
+            return await cq.answer("Product not found", show_alert=True)
+        if p["status"] != "active":
+            return await cq.answer("🛠 Ye product abhi maintenance me hai.", show_alert=True)
+        await cq.answer()
+        plans = q("SELECT * FROM plans WHERE product_id=? ORDER BY price", (arg,)).fetchall()
+        kb = []
+        for pl in plans:
+            left = q("SELECT COUNT(*) c FROM stock WHERE plan_id=? AND sold=0", (pl["id"],)).fetchone()["c"]
+            tag = f"{pl['label']} — ₹{price_for(user, pl):g}" + ("" if left else " (Out of stock)")
+            kb.append([b(tag, f"plan:{pl['id']}", "primary" if left else "danger")])
+        kb.append([b("👆 Back", f"cat:{p['category']}", "danger")])
+        txt = f"📦 <b>{esc(p['name'])}</b>\n\nPlan select karo:" if plans else f"📦 <b>{esc(p['name'])}</b>\n\nAbhi koi plan available nahi."
+        return await show(update, txt, kb)
+
+    if act == "plan":
+        pl = q("SELECT pl.*, p.name pname, p.category FROM plans pl JOIN products p ON p.id=pl.product_id WHERE pl.id=?", (arg,)).fetchone()
+        if not pl:
+            return await cq.answer("Plan not found", show_alert=True)
+        await cq.answer()
+        price = price_for(user, pl)
+        txt = (f"🧾 <b>Order Summary</b>\n\n📦 Product: <b>{esc(pl['pname'])}</b>\n"
+               f"⏱ Plan: <b>{esc(pl['label'])}</b>\n💵 Price: <b>₹{price:g}</b>\n"
+               f"💰 Your balance: ₹{user['balance']:.2f}")
+        kb = [[b("✅ Confirm Buy", f"buy:{pl['id']}", "success")],
+              [b("👆 Back", f"prod:{pl['product_id']}", "danger")]]
+        return await show(update, txt, kb)
+
+    if act == "buy":
+        pl = q("SELECT pl.*, p.name pname FROM plans pl JOIN products p ON p.id=pl.product_id WHERE pl.id=?", (arg,)).fetchone()
+        if not pl:
+            return await cq.answer("Plan not found", show_alert=True)
+        price = price_for(user, pl)
+        if user["balance"] < price:
+            return await cq.answer(f"Balance kam hai. Need ₹{price - user['balance']:.2f} more.", show_alert=True)
+        k = q("SELECT * FROM stock WHERE plan_id=? AND sold=0 LIMIT 1", (arg,)).fetchone()
+        if not k:
+            return await cq.answer("❌ Out of stock", show_alert=True)
+        q("UPDATE stock SET sold=1 WHERE id=?", (k["id"],))
+        q("UPDATE users SET balance=balance-? WHERE id=?", (price, uid))
+        q("INSERT INTO purchases(user_id,plan_id,price,key) VALUES(?,?,?,?)", (uid, arg, price, k["key"]))
+        await cq.answer("✅ Purchase successful")
+        txt = (f"✅ <b>Purchase Successful</b>\n\n📦 {esc(pl['pname'])} — {esc(pl['label'])}\n"
+               f"💵 Paid: ₹{price:g}\n\n🔑 Your key:\n<code>{esc(k['key'])}</code>")
+        return await show(update, txt, [[b("🏠 Back to Menu", "home", "danger")]])
+
+    # ---- add balance ----
+    if act == "bal":
+        await cq.answer()
+        ctx.user_data.pop("await", None)
+        kb = [[b(f"₹{a}", f"amt:{a}", "primary") for a in QUICK_AMOUNTS[i:i + 2]] for i in range(0, len(QUICK_AMOUNTS), 2)]
+        kb += [[b("✏️ Custom Amount", "custom", "success")], [b("👆 Back to Menu", "home", "danger")]]
+        txt = (f"💵 <b>Add Balance</b>\n\nCurrent balance: ₹{user['balance']:.2f}\n\n"
+               f"Pick a quick amount below, or enter a custom amount.\n"
+               f"Min: ₹{MIN_TOPUP:,.2f} · Max: ₹{MAX_TOPUP:,.2f}")
+        return await show(update, txt, kb)
+
+    if act == "custom":
+        await cq.answer()
+        ctx.user_data["await"] = "custom"
+        return await show(update, f"✏️ Amount bhejo (₹{MIN_TOPUP:g} – ₹{MAX_TOPUP:g}):",
+                          [[b("👆 Back to Menu", "bal", "danger")]])
+
+    if act == "amt":
+        await cq.answer()
+        return await send_pay(update, ctx, float(arg))
+
+    # ---- profile ----
+    if act == "profile":
+        await cq.answer()
+        s = q("SELECT COUNT(*) c, COALESCE(SUM(price),0) t FROM purchases WHERE user_id=?", (uid,)).fetchone()
+        txt = (f"👑 <b>My Profile</b>\n\n🆔 ID: <code>{uid}</code>\n👤 Name: {esc(user['name'])}\n"
+               f"🎖 Role: <b>{user['role']}</b>\n💰 Balance: ₹{user['balance']:.2f}\n"
+               f"🔑 Keys bought: {s['c']}\n💸 Total spent: ₹{s['t']:.2f}")
+        return await show(update, txt, BACK_HOME)
+
+    # ---- reseller ----
+    if act == "reseller":
+        await cq.answer()
+        if user["role"] != "USER":
+            return await show(update, "👑 Aap pehle se <b>" + user["role"] + "</b> ho.", BACK_HOME)
+        need = max(0.0, RESELLER_FEE - user["balance"])
+        txt = (
+            "👑 <b>BECOME A RESELLER</b>\n━━━━━━━━━━━━━━━━\n\n"
+            "<b>Unlock reseller-only perks:</b>\n"
+            "├ 💵 Discounted reseller prices on plans\n"
+            "└ 🤝 Reseller account status on this shop\n\n"
+            "<b>How it works:</b>\n"
+            f"Pay the one-time activation fee of <b>₹{RESELLER_FEE:.2f}</b> from your wallet. "
+            "Your account is upgraded <b>instantly</b> — no application, no admin approval.\n\n"
+            "🚨 The activation fee is <b>non-refundable</b> and is not credited back to your wallet.\n\n"
+            "📌 <b>Reseller Rules</b>\n"
+            f"• Har {RESELLER_DAYS} din me kam se kam <b>{RESELLER_QUOTA} keys sell</b> karni hongi.\n"
+            f"• Agar quota complete nahi hota, to {RESELLER_DAYS} din baad account automatically <b>User</b> me convert ho jayega. "
+            "Aapka wallet balance jaisa hai waisa hi rahega — usme se kuch nahi kata jayega.\n\n"
+            "📊 <b>Your wallet</b>\n"
+            f"— 💵 Balance: ₹{user['balance']:.2f}\n"
+            f"— 💸 Activation fee: ₹{RESELLER_FEE:.2f}\n"
+            f"— ➖ Remaining needed: ₹{need:.2f}"
+        )
+        if need > 0:
+            kb = [[b(f"🪙 Add Balance Now (need ₹{need:.2f} more)", "bal", "success")]]
+        else:
+            kb = [[b(f"✅ Pay ₹{RESELLER_FEE:.2f} & Upgrade", "reseller_pay", "success")]]
+        kb.append([b("👆 Back to Home", "home", "danger")])
+        return await show(update, txt, kb)
+
+    if act == "reseller_pay":
+        if user["role"] != "USER" or user["balance"] < RESELLER_FEE:
+            return await cq.answer("Upgrade possible nahi.", show_alert=True)
+        q("UPDATE users SET balance=balance-?, role='RESELLER', reseller_since=? WHERE id=?",
+          (RESELLER_FEE, now().strftime(FMT), uid))
+        await cq.answer("🎉 Reseller ban gaye!", show_alert=True)
+        user = get_user(update.effective_user)
+        text, kb = home_view(user)
+        return await show(update, text, kb)
+
+    # ---- how to use ----
+    if act == "howto":
+        await cq.answer()
+        txt = ("❗ <b>How to use this bot:</b>\n"
+               "1. Add balance via UPI\n"
+               "2. Tap Buy Now and pick a product\n"
+               "3. Key is delivered instantly to this chat\n"
+               "4. Use Daily Gift once every 24 hours for free bonus balance")
+        return await show(update, txt, [[b("👆 Back", "home", "danger")]])
+
+    # ---- lucky (daily gift) ----
+    if act == "lucky":
+        if user["last_gift"]:
+            nxt = datetime.strptime(user["last_gift"], FMT) + timedelta(hours=24)
+            if now() < nxt:
+                left = nxt - now()
+                h, m = left.seconds // 3600, left.seconds % 3600 // 60
+                return await cq.answer(f"🎁 Agla gift {h}h {m}m baad milega.", show_alert=True)
+        amt = random.randint(*GIFT_RANGE)
+        q("UPDATE users SET balance=balance+?, last_gift=? WHERE id=?", (amt, now().strftime(FMT), uid))
+        return await cq.answer(f"🎉 Lucky! ₹{amt} wallet me add ho gaye.", show_alert=True)
+
+    # ---- share ----
+    if act == "share":
+        await cq.answer()
+        link = f"https://t.me/{ctx.bot.username}?start=ref{uid}"
+        txt = f"🔷 <b>Share & Earn</b>\n\nApna referral link:\n<code>{link}</code>\n\nHar naye user par ₹{REF_BONUS:g} bonus!"
+        kb = [[b("📤 Share Link", url=f"https://t.me/share/url?url={link}")],
+              [b("👆 Back", "home", "danger")]]
+        return await show(update, txt, kb)
+
+    # ---- top 5 ----
+    if act == "top5":
+        await cq.answer()
+        month = now().strftime("%Y-%m")
+        rows = q("""SELECT u.name, u.role, COUNT(*) keys, SUM(p.price) total FROM purchases p
+                    JOIN users u ON u.id=p.user_id WHERE strftime('%Y-%m',p.ts)=?
+                    GROUP BY p.user_id ORDER BY total DESC LIMIT 5""", (month,)).fetchall()
+        txt = (f"👑 <b>TOP 5 SELLERS MONTHLY</b>\n🗓 <i>{now().strftime('%B %Y')} — list resets automatically on the 1st of every month</i>\n"
+               "━━━━━━━━━━━━━━━━━━\n\n")
+        if not rows:
+            txt += "Abhi tak koi purchase nahi hui."
+        for i, r in enumerate(rows, 1):
+            txt += (f"{i}. <b>{esc(r['name'])}</b>\n👑 Role: {r['role']}\n"
+                    f"🔑 Keys: {r['keys']}\n💵 Total Buy: ₹{r['total']:.2f}\n\n")
+        return await show(update, txt, [[b("👆 Back to Menu", "home", "danger")]])
+
+    # ---- admin ----
+    if act == "admin" and is_admin(uid):
+        await cq.answer()
+        txt = ("🛡 <b>Admin Panel</b>\n\n"
+               "<code>/products</code> – list products & plans\n"
+               "<code>/addproduct category | name | active/maint</code>\n"
+               "<code>/addplan product_id | label | price | reseller_price</code>\n"
+               "<code>/addkeys plan_id</code> (next lines = keys, ek line me ek)\n"
+               "<code>/addbalance user_id amount</code>\n"
+               "<code>/setstatus product_id active/maint</code>\n"
+               "<code>/broadcast message</code>\n"
+               "<code>/stats</code>\n\n"
+               "Categories: " + ", ".join(CATEGORIES))
+        return await show(update, txt, BACK_HOME)
+
+    # ---- topup approve / reject ----
+    if act in ("tp_ok", "tp_no") and is_admin(uid):
+        t = q("SELECT * FROM topups WHERE id=?", (arg,)).fetchone()
+        if not t or t["status"] != "pending":
+            return await cq.answer("Already handled", show_alert=True)
+        ok = act == "tp_ok"
+        q("UPDATE topups SET status=? WHERE id=?", ("approved" if ok else "rejected", arg))
+        if ok:
+            q("UPDATE users SET balance=balance+? WHERE id=?", (t["amount"], t["user_id"]))
+        await cq.answer("Done")
+        mark = "\n\n✅ APPROVED" if ok else "\n\n❌ REJECTED"
+        try:
+            if cq.message.photo:
+                await cq.edit_message_caption((cq.message.caption or "") + mark)
+            else:
+                await cq.edit_message_text((cq.message.text or "") + mark)
+        except BadRequest:
+            pass
+        msg = f"✅ ₹{t['amount']:g} wallet me add ho gaye." if ok else f"❌ ₹{t['amount']:g} ka top-up reject hua. Support se contact karo."
+        await ctx.bot.send_message(t["user_id"], msg)
+        return
+
+    await cq.answer()
+
+
+# ---------- payment flow ----------
+async def send_pay(update, ctx, amount):
+    ctx.user_data["await"] = ("utr", amount)
+    txt = (f"💳 <b>Pay ₹{amount:g} via UPI</b>\n\nUPI ID: <code>{esc(UPI_ID)}</code>\n"
+           f"Amount: <b>₹{amount:g}</b>\n\n"
+           "Payment ke baad yahan <b>screenshot</b> ya <b>UTR / Transaction ID</b> bhejo.\n"
+           "Admin verify karke balance add kar dega.")
+    await show(update, txt, [[b("👆 Back to Menu", "bal", "danger")]])
+
+
+async def on_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    aw = ctx.user_data.get("await")
+    if not aw:
+        return
+    msg = update.message
+    user = get_user(update.effective_user)
+
+    if aw == "custom":
+        try:
+            amt = float((msg.text or "").replace("₹", "").strip())
+        except ValueError:
+            return await msg.reply_text("❌ Sahi number bhejo.")
+        if not MIN_TOPUP <= amt <= MAX_TOPUP:
+            return await msg.reply_text(f"❌ Amount ₹{MIN_TOPUP:g} se ₹{MAX_TOPUP:g} ke beech hona chahiye.")
+        return await send_pay(update, ctx, amt)
+
+    if isinstance(aw, tuple) and aw[0] == "utr":
+        amt = aw[1]
+        ctx.user_data.pop("await")
+        tid = q("INSERT INTO topups(user_id,amount) VALUES(?,?)", (user["id"], amt)).lastrowid
+        cap = (f"💳 <b>Top-up request #{tid}</b>\n👤 {esc(user['name'])} (<code>{user['id']}</code>)\n"
+               f"💵 Amount: ₹{amt:g}\n📝 {esc(msg.text or msg.caption or 'screenshot')}")
+        kb = InlineKeyboardMarkup([[b("✅ Approve", f"tp_ok:{tid}", "success"), b("❌ Reject", f"tp_no:{tid}", "danger")]])
+        for a in ADMIN_IDS:
+            try:
+                if msg.photo:
+                    await ctx.bot.send_photo(a, msg.photo[-1].file_id, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+                else:
+                    await ctx.bot.send_message(a, cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception as e:
+                logging.warning("admin notify failed: %s", e)
+        await msg.reply_text("✅ Request admin ko bhej di gayi. Verify hote hi balance add ho jayega.")
+
+
+# ---------- admin commands ----------
+def admin_only(fn):
+    async def w(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if is_admin(update.effective_user.id):
+            return await fn(update, ctx)
+    return w
+
+
+@admin_only
+async def cmd_products(update, ctx):
+    out = ""
+    for p in q("SELECT * FROM products ORDER BY category,id").fetchall():
+        out += f"\n<b>#{p['id']}</b> [{p['category']}] {esc(p['name'])} ({p['status']})\n"
+        for pl in q("SELECT * FROM plans WHERE product_id=?", (p["id"],)).fetchall():
+            left = q("SELECT COUNT(*) c FROM stock WHERE plan_id=? AND sold=0", (pl["id"],)).fetchone()["c"]
+            out += f"   • plan #{pl['id']} {esc(pl['label'])} ₹{pl['price']:g}/₹{pl['reseller_price']:g} stock:{left}\n"
+    await update.message.reply_text(out or "Koi product nahi.", parse_mode=ParseMode.HTML)
+
+
+@admin_only
+async def cmd_addproduct(update, ctx):
+    try:
+        cat, name, st = [x.strip() for x in update.message.text.split(" ", 1)[1].split("|")]
+        assert cat in CATEGORIES
+    except Exception:
+        return await update.message.reply_text("Usage: /addproduct root | PRODUCT NAME | active")
+    st = "active" if st.lower().startswith("act") else "maint"
+    pid = q("INSERT INTO products(category,name,status) VALUES(?,?,?)", (cat, name, st)).lastrowid
+    await update.message.reply_text(f"✅ Product #{pid} added")
+
+
+@admin_only
+async def cmd_addplan(update, ctx):
+    try:
+        pid, label, price, rp = [x.strip() for x in update.message.text.split(" ", 1)[1].split("|")]
+        plid = q("INSERT INTO plans(product_id,label,price,reseller_price) VALUES(?,?,?,?)",
+                 (int(pid), label, float(price), float(rp))).lastrowid
+    except Exception:
+        return await update.message.reply_text("Usage: /addplan 1 | 1 Day | 100 | 80")
+    await update.message.reply_text(f"✅ Plan #{plid} added")
+
+
+@admin_only
+async def cmd_addkeys(update, ctx):
+    lines = update.message.text.split("\n")
+    try:
+        plan_id = int(lines[0].split()[1])
+    except Exception:
+        return await update.message.reply_text("Usage:\n/addkeys 3\nKEY1\nKEY2")
+    keys = [k.strip() for k in lines[1:] if k.strip()]
+    for k in keys:
+        q("INSERT INTO stock(plan_id,key) VALUES(?,?)", (plan_id, k))
+    await update.message.reply_text(f"✅ {len(keys)} keys added to plan #{plan_id}")
+
+
+@admin_only
+async def cmd_setstatus(update, ctx):
+    try:
+        pid, st = update.message.text.split()[1:3]
+        q("UPDATE products SET status=? WHERE id=?", ("active" if st.startswith("act") else "maint", int(pid)))
+        await update.message.reply_text("✅ Updated")
+    except Exception:
+        await update.message.reply_text("Usage: /setstatus 1 active|maint")
+
+
+@admin_only
+async def cmd_addbalance(update, ctx):
+    try:
+        uid, amt = update.message.text.split()[1:3]
+        q("UPDATE users SET balance=balance+? WHERE id=?", (float(amt), int(uid)))
+        await update.message.reply_text("✅ Balance updated")
+        await ctx.bot.send_message(int(uid), f"💰 ₹{float(amt):g} aapke wallet me add hue.")
+    except Exception:
+        await update.message.reply_text("Usage: /addbalance user_id amount")
+
+
+@admin_only
+async def cmd_broadcast(update, ctx):
+    text = update.message.text.split(" ", 1)[1] if " " in update.message.text else ""
+    if not text:
+        return await update.message.reply_text("Usage: /broadcast message")
+    ok = 0
+    for u in q("SELECT id FROM users").fetchall():
+        try:
+            await ctx.bot.send_message(u["id"], text)
+            ok += 1
+        except Exception:
+            pass
+    await update.message.reply_text(f"📣 Sent to {ok} users")
+
+
+@admin_only
+async def cmd_stats(update, ctx):
+    u = q("SELECT COUNT(*) c FROM users").fetchone()["c"]
+    s = q("SELECT COUNT(*) c, COALESCE(SUM(price),0) t FROM purchases").fetchone()
+    await update.message.reply_text(f"👥 Users: {u}\n🔑 Keys sold: {s['c']}\n💰 Revenue: ₹{s['t']:.2f}")
+
+
+# ---------- reseller quota job (daily) ----------
+async def reseller_check(ctx: ContextTypes.DEFAULT_TYPE):
+    for r in q("SELECT * FROM users WHERE role='RESELLER' AND reseller_since IS NOT NULL").fetchall():
+        since = datetime.strptime(r["reseller_since"], FMT)
+        if now() < since + timedelta(days=RESELLER_DAYS):
+            continue
+        cnt = q("SELECT COUNT(*) c FROM purchases WHERE user_id=? AND ts>=?", (r["id"], r["reseller_since"])).fetchone()["c"]
+        if cnt >= RESELLER_QUOTA:
+            q("UPDATE users SET reseller_since=? WHERE id=?", (now().strftime(FMT), r["id"]))
+        else:
+            q("UPDATE users SET role='USER', reseller_since=NULL WHERE id=?", (r["id"],))
+            try:
+                await ctx.bot.send_message(r["id"], "ℹ️ Quota complete nahi hua, isliye account User me convert ho gaya. Wallet balance same hai.")
+            except Exception:
+                pass
+
+
+def main():
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    for name, fn in [("products", cmd_products), ("addproduct", cmd_addproduct), ("addplan", cmd_addplan),
+                     ("addkeys", cmd_addkeys), ("setstatus", cmd_setstatus), ("addbalance", cmd_addbalance),
+                     ("broadcast", cmd_broadcast), ("stats", cmd_stats)]:
+        app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CallbackQueryHandler(on_cb))
+    app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, on_input))
+    app.job_queue.run_daily(reseller_check, time=dtime(0, 5))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
